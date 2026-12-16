@@ -1454,7 +1454,7 @@ impl<'a> GpuModel<'a> {
                 } else { None };
                 // The DSpark markov bias spans the whole target vocab, so it cannot be added to shortlist-narrowed
                 // logits: with a markov head the shortlist stays off.
-                let short = if markov.is_some() || !output_lora.is_empty() { None } else { build_shortlist(m, &*gpu, output.as_ref())? };
+                let short = if markov.is_some() || (!output_lora.is_empty() && !gpu.supports_lora_rows_subset()) { None } else { build_shortlist(m, &*gpu, output.as_ref())? };
                 let has_short = short.is_some();
                 let selector = if dc.selector_rank > 0 {
                     let pt = m.w.get("dflash.selector.pred_codebook.weight")?;
@@ -1593,7 +1593,7 @@ impl<'a> GpuModel<'a> {
                     use_short: std::cell::Cell::new(false),
                 })
             } else {
-                let short = if !output_lora.is_empty() { None } else { build_shortlist(m, &*gpu, output.as_ref())? };
+                let short = if !output_lora.is_empty() && !gpu.supports_lora_rows_subset() { None } else { build_shortlist(m, &*gpu, output.as_ref())? };
                 let has_short = short.is_some();
                 Some(MtpHead {
                     layer: load_layer(il, LayerKind::Attn)?,
@@ -3955,6 +3955,20 @@ impl<'a> GpuModel<'a> {
         Ok(())
     }
 
+    /// Add runtime `output.weight` LoRA deltas onto shortlisted `logits` (`nt` rows of `n_out` indexed by `row_ids`).
+    fn add_output_lora_subset(&self, h: u64, nt: usize, row_ids: u64, n_out: usize, logits: u64) -> anyhow::Result<()> {
+        if self.output_lora.is_empty() || nt == 0 || n_out == 0 {
+            return Ok(());
+        }
+        let c = &self.m.cfg;
+        let z = self.output_lora_zero.as_ref().unwrap().addr();
+        let tmp = self.output_lora_tmp.as_ref().unwrap().addr();
+        for d in &self.output_lora {
+            self.gpu.lora_rows_subset(d.a.addr(), d.b.addr(), d.rank, c.n_embd, c.n_vocab, 1, h, 0, nt, z, z, 0, d.mult, tmp, 1, row_ids, n_out, logits)?;
+        }
+        Ok(())
+    }
+
     /// Per-stream RMSNorm of nt stacks (rows of hc * n_embd) at `x` with the hc * n_embd gamma `w` into `out`.
     fn gnorm(&self, x: u64, w: u64, out: u64, nt: usize) -> anyhow::Result<()> {
         let c = &self.m.cfg;
@@ -4286,6 +4300,7 @@ impl<'a> GpuModel<'a> {
         if use_short {
             let sl = df.short.as_ref().unwrap();
             g.gemv_rows_n(out_w, df.h.addr(), ne, hq, sl.buf.addr(), sl.ids.len(), self.logits.addr(), n_draft)?;
+            self.add_output_lora_subset(df.h.addr(), n_draft, sl.buf.addr(), sl.ids.len(), self.logits.addr())?;
             if df.selector.is_none() && df.markov.is_none() {
                 g.argmax_rows(self.logits.addr(), sl.ids.len(), n_draft, self.amax.addr())?;
             }
@@ -5161,6 +5176,7 @@ impl<'a> GpuModel<'a> {
                         g.gemv_rows(self.output.as_ref().unwrap(), hp, sl.buf.addr(), sl.ids.len(), self.logits.addr())?;
                     }
                 }
+                self.add_output_lora_subset(hp, 1, sl.buf.addr(), sl.ids.len(), self.logits.addr())?;
                 g.argmax_rows(self.logits.addr(), sl.ids.len(), 1, self.amax.addr())?;
             } else {
                 match &h.hc_head {
