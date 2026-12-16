@@ -115,8 +115,8 @@ pub(crate) fn make_qwen3moe(path: &Path) {
     add_t("blk.0.ffn_gate_inp.weight", &[n, N_EXPERT as u64], 0.01);
     add_t("blk.0.ffn_gate_exps.weight", &[n, n, N_EXPERT as u64], 0.01);
     add_t("blk.0.ffn_up_exps.weight", &[n, n, N_EXPERT as u64], 0.01);
-    // A dense tensor between the experts splits their mapped pages into three ranges, as a real file's do.
-    add_t("blk.0.ffn_norm_dense.weight", &[n, n], 0.01);
+    // A dense tensor larger than one 16 KiB OS page splits their mapped pages into separate ranges, as a real file's do.
+    add_t("blk.0.ffn_norm_dense.weight", &[n, n * 2], 0.01);
     add_t("blk.0.ffn_down_exps.weight", &[n, n, N_EXPERT as u64], 0.01);
     let n_tensors = 14u64;
     let mut gg = Vec::new();
