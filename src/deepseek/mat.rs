@@ -441,7 +441,7 @@ pub(crate) mod dev {
         pub fn upload_on(&mut self, d: usize, data: &[u8], ty: GgmlType, rows: usize, cols: usize, scale: f32) -> Option<u32> {
             self.reclaim();
             let p = &mut self.parts[d];
-            let t = p.be.upload(&Tensor { ty, cols, rows, data, scale }).ok()?;
+            let t = p.be.upload_with_use(&Tensor { ty, cols, rows, data, scale }, crate::backend::WeightUse::Matrix).ok()?;
             p.bytes += data.len();
             p.ts.push(t);
             crate::weights::cold(data);
