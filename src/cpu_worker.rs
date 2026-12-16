@@ -5,7 +5,7 @@
 //! GPU combine kernel waits on only if the layer missed.
 
 use crate::model::Model;
-use crate::backend::{Backend, Buf};
+use crate::backend::{Backend, Buf, MoeSync};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering, fence};
 use std::sync::{Arc, mpsc};
 use std::thread::JoinHandle;
@@ -101,7 +101,8 @@ pub struct CpuWorker {
     pub layout: Mailbox,
     seq: u32,
     layers: Vec<usize>,
-    tx: Option<mpsc::Sender<u32>>,
+    tx: Option<mpsc::Sender<(u32, Vec<usize>)>>,
+    moe_sync: Option<Arc<dyn MoeSync>>,
     stop: Arc<AtomicBool>,
     busy_ns: Arc<AtomicU64>,
     thread: Option<JoinHandle<()>>,
@@ -115,10 +116,12 @@ impl CpuWorker {
         let len = layout.stride * moe_layers.iter().max().map_or(0, |&il| il + 1);
         let (mem, host) = gpu.host_mailbox(len)?;
         let (host, dev) = (host as usize, mem.addr());
+        let moe_sync = gpu.moe_sync_for(dev, mem.len());
 
-        let (tx, rx) = mpsc::channel::<u32>();
+        let (tx, rx) = mpsc::channel::<(u32, Vec<usize>)>();
         let (stop, busy_ns) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicU64::new(0)));
         let (st, bn) = (stop.clone(), busy_ns.clone());
+        let sync_w = moe_sync.clone();
         let mp = m as *const Model as usize;
         let lay = Mailbox::new(c.n_expert_used, c.n_embd);
         let layers = moe_layers.clone();
@@ -155,25 +158,39 @@ impl CpuWorker {
             let mut multi_sels: Vec<Vec<(usize, f32)>> = Vec::with_capacity(TMAX);
             let mut multi_rows: Vec<usize> = Vec::with_capacity(TMAX);
             let w = |i: usize| host as *mut u32 as usize + 4 * i;
-            // Every forward raises the first MoE layer first: a newer seq there means the GPU started the next token.
-            let first = moe_layers.first().map_or(0, |&il| il * lay.stride);
-            while let Ok(seq) = rx.recv() {
-                for &il in &moe_layers {
+            while let Ok((seq, active_layers)) = rx.recv() {
+                let first = active_layers.first().map_or(0, |&il| il * lay.stride);
+                for (ord, &il) in active_layers.iter().enumerate() {
                     let b = il * lay.stride;
                     let at = |o: usize| (w(b + o)) as *mut u32;
-                    // Skip the layer on its skip flag, or on a newer seq on it or on the first MoE layer (the GPU
-                    // already moved on to the next token, so it did not wait for this one). Waiting for the old seq
-                    // would hang: a forward that failed after `begin` raised none of its layers.
-                    let req = || unsafe { at(REQ).read_volatile() };
-                    let skip = || unsafe {
-                        let f = |o: usize| (w(first + o) as *mut u32).read_volatile();
-                        skip_word(seq, at(SKIP).read_volatile(), f(REQ), f(SKIP))
-                    };
-                    let Some(r) = wait_req_hot(seq, req, skip, &st) else { return };
-                    if r != seq { continue; }
-                    // mfence: loads of write-combining memory (the Vulkan BAR mailbox) are weakly ordered, so an
-                    // acquire fence (no instruction on x86) would not keep them after the REQ load.
-                    fence(Ordering::SeqCst);
+                    let mut ev_val = 0u64;
+                    if let Some(sync) = &sync_w {
+                        ev_val = sync.make_ev(seq, ord as u32);
+                        let abort_val = sync.make_ev(seq.wrapping_add(1), 0);
+                        if !sync.wait_gpu(ev_val, abort_val, &st) {
+                            if st.load(Ordering::Relaxed) { return; }
+                            break;
+                        }
+                        fence(Ordering::Acquire);
+                        if unsafe { at(REQ).read_volatile() } != seq {
+                            sync.signal_gpu(ev_val);
+                            continue;
+                        }
+                    } else {
+                        // Skip the layer on its skip flag, or on a newer seq on it or on the first MoE layer (the GPU
+                        // already moved on to the next token, so it did not wait for this one). Waiting for the old seq
+                        // would hang: a forward that failed after `begin` raised none of its layers.
+                        let req = || unsafe { at(REQ).read_volatile() };
+                        let skip = || unsafe {
+                            let f = |o: usize| (w(first + o) as *mut u32).read_volatile();
+                            skip_word(seq, at(SKIP).read_volatile(), f(REQ), f(SKIP))
+                        };
+                        let Some(r) = wait_req_hot(seq, req, skip, &st) else { return };
+                        if r != seq { continue; }
+                        // mfence: loads of write-combining memory (the Vulkan BAR mailbox) are weakly ordered, so an
+                        // acquire fence (no instruction on x86) would not keep them after the REQ load.
+                        fence(Ordering::SeqCst);
+                    }
                     let t0 = Instant::now();
                     let rd = |o: usize| unsafe { at(o).read_volatile() };
                     let nt = (rd(NTOK) as usize).clamp(1, TMAX);
@@ -255,18 +272,27 @@ impl CpuWorker {
                     fence(Ordering::SeqCst);
                     unsafe { at(DONE).write_volatile(seq) };
                     fence(Ordering::SeqCst);
+                    if let Some(sync) = &sync_w {
+                        sync.signal_gpu(ev_val);
+                    }
                     bn.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
 
                 }
             }
         }))?;
-        Ok(CpuWorker { _mem: mem, host, dev, layout, seq: 0, layers, tx: Some(tx), stop, busy_ns, thread: Some(thread) })
+        Ok(CpuWorker { _mem: mem, host, dev, layout, seq: 0, layers, tx: Some(tx), moe_sync, stop, busy_ns, thread: Some(thread) })
     }
 
-    /// Start a new token: returns the sequence number the GPU must publish with.
+    /// Start a new token across all configured MoE layers: returns the sequence number the GPU must publish with.
     pub fn begin(&mut self) -> u32 {
+        let layers = self.layers.clone();
+        self.begin_layers(layers)
+    }
+
+    /// Start a new token for a specific subset of active (partially resident) MoE layers.
+    pub fn begin_layers(&mut self, active_layers: Vec<usize>) -> u32 {
         self.seq = self.seq.wrapping_add(1).max(1);
-        let _ = self.tx.as_ref().unwrap().send(self.seq);
+        let _ = self.tx.as_ref().unwrap().send((self.seq, active_layers));
         self.seq
     }
 
@@ -396,6 +422,9 @@ pub(crate) unsafe fn read_wc(p: *const u32, out: &mut [u32]) {
 impl Drop for CpuWorker {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
+        if let Some(sync) = &self.moe_sync {
+            sync.detach();
+        }
         self.tx = None;
         if let Some(t) = self.thread.take() { let _ = t.join(); }
     }
